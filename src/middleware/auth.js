@@ -18,8 +18,7 @@ async function verifyJwtTokenString(token) {
   if (process.env.JWT_ISSUER) verifyOptions.issuer = process.env.JWT_ISSUER;
   if (process.env.JWT_AUDIENCE) verifyOptions.audience = process.env.JWT_AUDIENCE;
 
-  const explicitJwksBase =
-    process.env.BETTER_AUTH_URL || process.env.CLIENT_URL;
+  const explicitJwksBase = process.env.BETTER_AUTH_URL;
 
   if (explicitJwksBase && process.env.USE_LOCAL_JWKS !== "true") {
     try {
@@ -96,6 +95,10 @@ export function sanitizeUser(user) {
     role: user.role || "customer",
     isBlocked: Boolean(user.isBlocked),
     businessName: user.businessName || null,
+    bio: user.bio || null,
+    location: user.location || null,
+    vendorApplicationStatus: user.vendorApplicationStatus || null,
+    vendorApplication: user.vendorApplication || null,
     subscriptionPlan: effectivePlan,
     subscriptionExpiresAt: user.subscriptionExpiresAt || null,
     createdAt: user.createdAt || null,

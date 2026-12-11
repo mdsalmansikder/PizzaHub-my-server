@@ -68,7 +68,6 @@ router.post(
 
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
-      payment_method_types: ["card"],
       customer_email: req.user.email,
       client_reference_id: req.user.id,
       metadata: {
@@ -120,6 +119,19 @@ function buildUserFilter(vendorId) {
     : { id: vendorId };
 }
 
+// Stripe's current API exposes the subscription under
+// `invoice.parent.subscription_details.subscription`. Older payloads used the
+// top-level `invoice.subscription` field, so support both shapes.
+function getInvoiceSubscriptionId(invoice) {
+  const parentSubscription =
+    invoice?.parent?.subscription_details?.subscription;
+  const id =
+    parentSubscription && typeof parentSubscription === "object"
+      ? parentSubscription.id
+      : parentSubscription;
+  return id || invoice?.subscription || null;
+}
+
 // Raw-body Stripe Webhook handler (mounted BEFORE express.json())
 export async function handleStripeWebhook(req, res) {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
@@ -143,9 +155,10 @@ export async function handleStripeWebhook(req, res) {
     const stripe = getStripeClient(req.app);
     event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
   } catch (err) {
+    console.warn("Stripe webhook signature verification failed.");
     return res.status(400).json({
       success: false,
-      message: `Webhook signature verification failed: ${err.message}`,
+      message: "Webhook signature verification failed.",
     });
   }
 
@@ -164,12 +177,12 @@ export async function handleStripeWebhook(req, res) {
       const session = event.data.object;
       const vendorId =
         session.metadata?.vendorId || session.client_reference_id;
+      const isSubscriptionCheckout = session.mode === "subscription";
+      const isPaidCheckout = ["paid", "no_payment_required"].includes(
+        session.payment_status
+      );
 
-      if (
-        vendorId &&
-        (session.payment_status === "paid" ||
-          session.status === "complete")
-      ) {
+      if (vendorId && isSubscriptionCheckout && isPaidCheckout) {
         const expiresAt = new Date(
           Date.now() + PREMIUM_DURATION_DAYS * 24 * 60 * 60 * 1000
         );
@@ -209,7 +222,10 @@ export async function handleStripeWebhook(req, res) {
       event.type === "invoice.payment_failed"
     ) {
       const obj = event.data.object;
-      const subscriptionId = obj.subscription || obj.id;
+      const subscriptionId =
+        event.type === "invoice.payment_failed"
+          ? getInvoiceSubscriptionId(obj)
+          : obj.subscription || obj.id;
       if (subscriptionId) {
         const vendor = await users.findOne({
           stripeSubscriptionId: subscriptionId,
@@ -242,7 +258,7 @@ export async function handleStripeWebhook(req, res) {
       }
     } else if (event.type === "invoice.payment_succeeded") {
       const invoice = event.data.object;
-      const subscriptionId = invoice.subscription;
+      const subscriptionId = getInvoiceSubscriptionId(invoice);
       if (subscriptionId) {
         const vendor = await users.findOne({
           stripeSubscriptionId: subscriptionId,

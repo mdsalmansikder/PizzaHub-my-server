@@ -9,6 +9,8 @@ process.env.DB_NAME = "a09assairmentdata_test";
 process.env.CLIENT_URL = "http://localhost:3000";
 process.env.BETTER_AUTH_SECRET =
   process.env.BETTER_AUTH_SECRET || "test-only-better-auth-secret-32-chars-min";
+process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
+process.env.GOOGLE_CLIENT_SECRET = "test-google-client-secret";
 process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret_1234567890";
 
 const { default: app } = await import("../index.js");
@@ -156,6 +158,27 @@ describe("PizzaHub Backend API Integration Tests", () => {
     assert.equal(adminSignup.status, 403);
   });
 
+  it("starts Google OAuth with a state and the Better Auth callback URL", async () => {
+    const response = await apiFetch("/api/auth/sign-in/social", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "google",
+        callbackURL: "http://localhost:3000/dashboard",
+      }),
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal(response.body.redirect, true);
+
+    const authorizationUrl = new URL(response.body.url);
+    assert.equal(
+      authorizationUrl.searchParams.get("redirect_uri"),
+      `${baseUrl}/api/auth/callback/google`
+    );
+    assert.ok(authorizationUrl.searchParams.get("state"));
+  });
+
   it("registers vendor, customer, and promotes an admin securely in DB", async () => {
     vendorAuth = await signUpAndGetJwt({
       name: "Mario Vendor",
@@ -192,6 +215,40 @@ describe("PizzaHub Backend API Integration Tests", () => {
       );
   });
 
+  it("preserves email/password sign-in and rejects duplicate email registration", async () => {
+    const signInResponse = await apiFetch("/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "customer1@pizzahub.test",
+        password: "Password1",
+      }),
+    });
+
+    assert.equal(signInResponse.status, 200);
+    assert.equal(signInResponse.body.user.id, customerAuth.user.id);
+
+    const userCountBefore = await db
+      .collection("users")
+      .countDocuments({ email: "customer1@pizzahub.test" });
+    const duplicateSignup = await apiFetch("/api/auth/sign-up/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Duplicate Customer",
+        email: "customer1@pizzahub.test",
+        password: "Password1",
+        role: "customer",
+      }),
+    });
+    const userCountAfter = await db
+      .collection("users")
+      .countDocuments({ email: "customer1@pizzahub.test" });
+
+    assert.notEqual(duplicateSignup.status, 200);
+    assert.equal(userCountAfter, userCountBefore);
+  });
+
   it("rejects missing or invalid JWT tokens with 401", async () => {
     const noToken = await apiFetch("/api/users/me");
     assert.equal(noToken.status, 401);
@@ -212,6 +269,21 @@ describe("PizzaHub Backend API Integration Tests", () => {
       body: JSON.stringify({ role: "admin" }),
     });
     assert.equal(forbiddenRole.status, 403);
+
+    // Better Auth's own update-user endpoint must not allow role escalation either
+    const betterAuthEscalation = await apiFetch("/api/auth/update-user", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: customerAuth.cookie,
+      },
+      body: JSON.stringify({ role: "admin" }),
+    });
+    assert.equal(betterAuthEscalation.status, 403);
+    const unchangedCustomer = await db
+      .collection("users")
+      .findOne({ email: customerAuth.user.email });
+    assert.equal(unchangedCustomer.role, "customer");
 
     const forbiddenPlan = await apiFetch("/api/users/me", {
       method: "PATCH",
@@ -307,6 +379,29 @@ describe("PizzaHub Backend API Integration Tests", () => {
       body: JSON.stringify({ itemName: "Hacked" }),
     });
     assert.equal(otherVendorEdit.status, 403);
+
+    // Vendor can deactivate a listing and resubmit it by editing content
+    const deactivateRes = await apiFetch(`/api/menu-items/${pendingItemId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${vendorAuth.token}`,
+      },
+      body: JSON.stringify({ status: "inactive" }),
+    });
+    assert.equal(deactivateRes.status, 200);
+    assert.equal(deactivateRes.body.data.item.status, "inactive");
+
+    const resubmitRes = await apiFetch(`/api/menu-items/${pendingItemId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${vendorAuth.token}`,
+      },
+      body: JSON.stringify({ description: "Updated veggie recipe for review" }),
+    });
+    assert.equal(resubmitRes.status, 200);
+    assert.equal(resubmitRes.body.data.item.status, "pending");
   });
 
   it("allows admin to approve menu items and browse with search, filter, sort, pagination", async () => {
@@ -361,6 +456,37 @@ describe("PizzaHub Backend API Integration Tests", () => {
       "/api/menu-items?search=Margherita&category=Classic&location=Dhaka"
     );
     assert.equal(searchRes.body.data.items.length, 1);
+
+    // Material edits to an approved listing require a fresh admin review
+    const editApproved = await apiFetch(`/api/menu-items/${approvedItemId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${vendorAuth.token}`,
+      },
+      body: JSON.stringify({ price: 11.25 }),
+    });
+    assert.equal(editApproved.status, 200);
+    assert.equal(editApproved.body.data.item.status, "pending");
+
+    const browseAfterEdit = await apiFetch("/api/menu-items?limit=10");
+    assert.equal(browseAfterEdit.body.data.items.length, 1);
+
+    const reapprove = await apiFetch(
+      `/api/admin/menu-items/${approvedItemId}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "approved" }),
+      }
+    );
+    assert.equal(reapprove.status, 200);
+
+    const browseAfterReapprove = await apiFetch("/api/menu-items?limit=10");
+    assert.equal(browseAfterReapprove.body.data.items.length, 2);
   });
 
   it("enforces order creation, anti-self-order, cancel, and vendor accept/reject", async () => {
@@ -497,6 +623,55 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({ isBlocked: false }),
     });
+
+    // Blocked vendors must disappear from the public marketplace and stop
+    // receiving new orders.
+    const blockVendorRes = await apiFetch(
+      `/api/admin/users/${vendorAuth.user.id}/block`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ isBlocked: true }),
+      }
+    );
+    assert.equal(blockVendorRes.status, 200);
+
+    const vendorBlockedAccess = await apiFetch("/api/users/me", {
+      headers: { Authorization: `Bearer ${vendorAuth.token}` },
+    });
+    assert.equal(vendorBlockedAccess.status, 403);
+
+    const browseWhileBlocked = await apiFetch("/api/menu-items?limit=10");
+    assert.equal(browseWhileBlocked.body.data.items.length, 0);
+
+    const blockedVendorOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: approvedItem2Id,
+        deliveryDate: "2026-12-30",
+        deliveryAddress: "789 Blocked Vendor Rd, Dhaka",
+      }),
+    });
+    assert.equal(blockedVendorOrder.status, 404);
+
+    await apiFetch(`/api/admin/users/${vendorAuth.user.id}/block`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminAuth.token}`,
+      },
+      body: JSON.stringify({ isBlocked: false }),
+    });
+
+    const browseAfterUnblock = await apiFetch("/api/menu-items?limit=10");
+    assert.equal(browseAfterUnblock.body.data.items.length, 2);
   });
 
   it("rejects malformed ImgBB upload requests", async () => {
@@ -634,5 +809,459 @@ describe("PizzaHub Backend API Integration Tests", () => {
 
     assert.equal(customerStats.status, 200);
     assert.equal(customerStats.body.data.totalOrders, 2);
+  });
+
+  it("supports multi-vendor profiles, availability toggling, discounts, and full order lifecycle", async () => {
+    // Second independent vendor (e.g. platform owner or partner kitchen) registers
+    const ownerVendorAuth = await signUpAndGetJwt({
+      name: "Owner Kitchen",
+      email: "owner.kitchen@pizzahub.test",
+      password: "Password123",
+      role: "vendor",
+      businessName: "Owner Wood-Fired Kitchen",
+    });
+    assert.equal(ownerVendorAuth.user.role, "vendor");
+
+    // Update ownerVendor profile with bio & location
+    const profileUpdate = await apiFetch("/api/users/me", {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerVendorAuth.token}`,
+      },
+      body: JSON.stringify({
+        location: "Gulshan, Dhaka",
+        bio: "Independent owner kitchen baking fresh sourdough pizzas.",
+      }),
+    });
+    assert.equal(profileUpdate.status, 200);
+    assert.equal(profileUpdate.body.data.user.location, "Gulshan, Dhaka");
+
+    // OwnerVendor creates a discounted featured pizza
+    const v2ItemRes = await apiFetch("/api/menu-items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerVendorAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemName: "Owner Special Diavola",
+        category: "Spicy",
+        description: "Spicy salami, fresh mozzarella, chili honey",
+        price: 20,
+        location: "Gulshan",
+        images: ["https://i.ibb.co/test/diavola.jpg"],
+        isAvailable: true,
+        discountPercent: 20,
+        isFeatured: true,
+      }),
+    });
+    assert.equal(v2ItemRes.status, 201);
+    const v2ItemId = v2ItemRes.body.data.item._id;
+
+    // Admin approves OwnerVendor's pizza
+    const approveRes = await apiFetch(`/api/admin/menu-items/${v2ItemId}/status`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminAuth.token}`,
+      },
+      body: JSON.stringify({ status: "approved" }),
+    });
+    assert.equal(approveRes.status, 200);
+
+    // Public vendor profile returns vendor info + available pizza
+    const vendorProfile = await apiFetch(`/api/users/vendors/${ownerVendorAuth.user.id}`);
+    assert.equal(vendorProfile.status, 200);
+    assert.equal(vendorProfile.body.data.vendor.businessName, "Owner Wood-Fired Kitchen");
+    assert.equal(vendorProfile.body.data.items.length, 1);
+
+    // Toggling availability to false hides it from public marketplace
+    const toggleOff = await apiFetch(`/api/menu-items/${v2ItemId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerVendorAuth.token}`,
+      },
+      body: JSON.stringify({ isAvailable: false }),
+    });
+    assert.equal(toggleOff.status, 200);
+
+    const hiddenCheck = await apiFetch(`/api/menu-items/${v2ItemId}`);
+    assert.equal(hiddenCheck.status, 404);
+
+    // Toggle back to available
+    const toggleOn = await apiFetch(`/api/menu-items/${v2ItemId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerVendorAuth.token}`,
+      },
+      body: JSON.stringify({ isAvailable: true }),
+    });
+    assert.equal(toggleOn.status, 200);
+
+    // Customer orders OwnerVendor's discounted pizza (20% off $20 = $16)
+    const orderRes = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: v2ItemId,
+        deliveryDate: "2026-12-26",
+        deliveryAddress: "Road 11, Banani, Dhaka",
+        message: "Extra crispy please",
+      }),
+    });
+    assert.equal(orderRes.status, 201);
+    const mvOrder = orderRes.body.data.order;
+    assert.equal(mvOrder.vendorId, ownerVendorAuth.user.id);
+    assert.equal(mvOrder.itemName, "Owner Special Diavola");
+    assert.equal(mvOrder.itemPrice, 16);
+
+    // Vendor1 cannot see or update OwnerVendor's order
+    const v1Forbidden = await apiFetch(`/api/orders/${mvOrder._id}/status`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${vendorAuth.token}`,
+      },
+      body: JSON.stringify({ status: "accepted" }),
+    });
+    assert.equal(v1Forbidden.status, 403);
+
+    // OwnerVendor receives the order and moves it through accept -> preparing -> out_for_delivery -> delivered
+    const v2Orders = await apiFetch("/api/orders/vendor-orders", {
+      headers: { Authorization: `Bearer ${ownerVendorAuth.token}` },
+    });
+    assert.equal(v2Orders.status, 200);
+    assert.ok(v2Orders.body.data.orders.some((o) => o._id === mvOrder._id));
+
+    for (const nextStatus of ["accepted", "preparing", "out_for_delivery", "delivered"]) {
+      const stepRes = await apiFetch(`/api/orders/${mvOrder._id}/status`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerVendorAuth.token}`,
+        },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      assert.equal(stepRes.status, 200);
+      assert.equal(stepRes.body.data.order.status, nextStatus);
+    }
+  });
+
+  it("allows a customer to apply for vendor status and admin to approve it", async () => {
+    const applicantAuth = await signUpAndGetJwt({
+      name: "Applicant Chef",
+      email: "applicant@pizzahub.test",
+      password: "Password123",
+      role: "customer",
+    });
+
+    const applyRes = await apiFetch("/api/users/vendor-apply", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${applicantAuth.token}`,
+      },
+      body: JSON.stringify({
+        businessName: "Applicant Oven",
+        location: "Dhanmondi, Dhaka",
+        bio: "Fresh artisan pies",
+      }),
+    });
+    assert.equal(applyRes.status, 201);
+    assert.equal(applyRes.body.data.user.vendorApplicationStatus, "pending");
+
+    // Duplicate pending application is rejected with 409
+    const dupApply = await apiFetch("/api/users/vendor-apply", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${applicantAuth.token}`,
+      },
+      body: JSON.stringify({
+        businessName: "Applicant Oven",
+        location: "Dhanmondi, Dhaka",
+      }),
+    });
+    assert.equal(dupApply.status, 409);
+
+    // Non-admin cannot review applications
+    const nonAdminReview = await apiFetch(
+      `/api/admin/users/${applicantAuth.user.id}/vendor-application`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${vendorAuth.token}`,
+        },
+        body: JSON.stringify({ status: "approved" }),
+      }
+    );
+    assert.equal(nonAdminReview.status, 403);
+
+    // Admin approves the application
+    const approveRes = await apiFetch(
+      `/api/admin/users/${applicantAuth.user.id}/vendor-application`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "approved" }),
+      }
+    );
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.body.data.user.role, "vendor");
+    assert.equal(approveRes.body.data.user.vendorApplicationStatus, "approved");
+
+    // Applications can only be reviewed once
+    const reReview = await apiFetch(
+      `/api/admin/users/${applicantAuth.user.id}/vendor-application`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "rejected" }),
+      }
+    );
+    assert.equal(reReview.status, 409);
+
+    // Users without a pending application cannot be approved
+    const noPendingReview = await apiFetch(
+      `/api/admin/users/${customerAuth.user.id}/vendor-application`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "approved" }),
+      }
+    );
+    assert.equal(noPendingReview.status, 409);
+
+    // Admin accounts cannot be converted by the vendor-application flow
+    const adminTargetReview = await apiFetch(
+      `/api/admin/users/${adminAuth.user.id}/vendor-application`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "rejected" }),
+      }
+    );
+    assert.equal(adminTargetReview.status, 403);
+  });
+
+  it("blocks duplicate active orders, non-customer orders, non-vendor Stripe sessions, and expired premium", async () => {
+    // 1. Admin cannot place a customer order
+    const adminOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: approvedItemId,
+        deliveryDate: "2026-12-28",
+        deliveryAddress: "Admin HQ, Dhaka",
+      }),
+    });
+    assert.equal(adminOrder.status, 403);
+
+    // 2. Customer places an order, then duplicate active order for same item & date is blocked (409)
+    const firstOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: approvedItemId,
+        deliveryDate: "2026-12-29",
+        deliveryAddress: "House 5, Road 2, Dhaka",
+      }),
+    });
+    assert.equal(firstOrder.status, 201);
+
+    const dupOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: approvedItemId,
+        deliveryDate: "2026-12-29",
+        deliveryAddress: "House 5, Road 2, Dhaka",
+      }),
+    });
+    assert.equal(dupOrder.status, 409);
+
+    // 3. Customer and Admin cannot create Vendor Stripe checkout sessions
+    const custCheckout = await apiFetch("/api/stripe/create-checkout-session", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${customerAuth.token}` },
+    });
+    assert.equal(custCheckout.status, 403);
+
+    const adminCheckout = await apiFetch("/api/stripe/create-checkout-session", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminAuth.token}` },
+    });
+    assert.equal(adminCheckout.status, 403);
+
+    // 4. Failed payment webhook downgrades vendor to free
+    const { ObjectId } = await import("mongodb");
+    await db.collection("users").updateOne(
+      { _id: new ObjectId(vendorAuth.user.id) },
+      { $set: { stripeSubscriptionId: "sub_test_fail_123" } }
+    );
+    const failPayload = JSON.stringify({
+      id: "evt_test_failed_1",
+      type: "invoice.payment_failed",
+      data: { object: { subscription: "sub_test_fail_123", currency: "usd" } },
+    });
+    const realStripe = new Stripe("sk_test_dummy_key_for_unit_tests");
+    const failSig = realStripe.webhooks.generateTestHeaderString({
+      payload: failPayload,
+      secret: process.env.STRIPE_WEBHOOK_SECRET,
+    });
+    const failWebhookRes = await apiFetch("/api/stripe/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "stripe-signature": failSig },
+      body: failPayload,
+    });
+    assert.equal(failWebhookRes.status, 200);
+
+    const meAfterFail = await apiFetch("/api/users/me", {
+      headers: { Authorization: `Bearer ${vendorAuth.token}` },
+    });
+    assert.equal(meAfterFail.body.data.user.subscriptionPlan, "free");
+
+    // 4b. Current Stripe API invoice shape (parent.subscription_details) renews premium
+    const renewPayload = JSON.stringify({
+      id: "evt_test_renewed_1",
+      type: "invoice.payment_succeeded",
+      data: {
+        object: {
+          id: "in_test_renewed_1",
+          parent: {
+            type: "subscription_details",
+            subscription_details: { subscription: "sub_test_fail_123" },
+          },
+          amount_paid: 1999,
+          currency: "usd",
+        },
+      },
+    });
+    const renewSig = realStripe.webhooks.generateTestHeaderString({
+      payload: renewPayload,
+      secret: process.env.STRIPE_WEBHOOK_SECRET,
+    });
+    const renewWebhookRes = await apiFetch("/api/stripe/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "stripe-signature": renewSig },
+      body: renewPayload,
+    });
+    assert.equal(renewWebhookRes.status, 200);
+
+    const meAfterRenew = await apiFetch("/api/users/me", {
+      headers: { Authorization: `Bearer ${vendorAuth.token}` },
+    });
+    assert.equal(meAfterRenew.body.data.user.subscriptionPlan, "premium");
+
+    // 5. Expired premium subscription is automatically downgraded on verifyToken
+    await db.collection("users").updateOne(
+      { _id: new ObjectId(vendorAuth.user.id) },
+      {
+        $set: {
+          subscriptionPlan: "premium",
+          subscriptionExpiresAt: new Date(Date.now() - 60 * 60 * 1000),
+        },
+      }
+    );
+    const meExpired = await apiFetch("/api/users/me", {
+      headers: { Authorization: `Bearer ${vendorAuth.token}` },
+    });
+    assert.equal(meExpired.body.data.user.subscriptionPlan, "free");
+  });
+
+  it("enforces the Free plan limit when resubmitting an inactive item", async () => {
+    const limitedVendor = await signUpAndGetJwt({
+      name: "Limited Vendor",
+      email: "limited-vendor@pizzahub.test",
+      password: "Password1",
+      role: "vendor",
+      businessName: "Limited Oven",
+    });
+
+    const createItem = (name) =>
+      apiFetch("/api/menu-items", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${limitedVendor.token}`,
+        },
+        body: JSON.stringify({
+          itemName: name,
+          category: "Classic",
+          description: `Fresh ${name} pizza`,
+          price: 9.5,
+          location: "Dhaka",
+          images: ["https://i.ibb.co/test/pizza.jpg"],
+        }),
+      });
+
+    await createItem("Limit One");
+    await createItem("Limit Two");
+    const third = await createItem("Limit Three");
+    assert.equal(third.status, 201);
+
+    // Deactivate the third item to free a slot, then use that slot
+    const thirdId = third.body.data.item._id;
+    const deactivate = await apiFetch(`/api/menu-items/${thirdId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${limitedVendor.token}`,
+      },
+      body: JSON.stringify({ status: "inactive" }),
+    });
+    assert.equal(deactivate.body.data.item.status, "inactive");
+
+    const fourth = await createItem("Limit Four");
+    assert.equal(fourth.status, 201);
+
+    // Resubmitting the inactive item would exceed the 3 active/pending limit
+    const resubmit = await apiFetch(`/api/menu-items/${thirdId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${limitedVendor.token}`,
+      },
+      body: JSON.stringify({ description: "Resubmitted description for review" }),
+    });
+    assert.equal(resubmit.status, 403);
+
+    const inactiveItems = await apiFetch(
+      "/api/menu-items/vendor/my-items?status=inactive",
+      { headers: { Authorization: `Bearer ${limitedVendor.token}` } }
+    );
+    assert.ok(
+      inactiveItems.body.data.items.some(
+        (item) => item._id === thirdId && item.status === "inactive"
+      )
+    );
   });
 });

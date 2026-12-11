@@ -111,6 +111,78 @@ router.patch(
   })
 );
 
+// Approve or reject a customer's vendor application
+router.patch(
+  "/users/:id/vendor-application",
+  asyncHandler(async (req, res) => {
+    const { status } = req.body || {};
+    if (!["approved", "rejected"].includes(status)) {
+      throw new AppError(422, "status must be 'approved' or 'rejected'.");
+    }
+
+    const { users } = await getCollections();
+    const id = req.params.id;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { id };
+    const existing = await users.findOne(filter);
+
+    if (!existing) {
+      throw new AppError(404, "User not found.");
+    }
+
+    if (existing.role === "admin") {
+      throw new AppError(
+        403,
+        "Admin accounts cannot be converted through the vendor application flow."
+      );
+    }
+
+    if (existing.vendorApplicationStatus !== "pending") {
+      throw new AppError(
+        409,
+        "This user has no pending vendor application to review."
+      );
+    }
+
+    const updateFields = {
+      vendorApplicationStatus: status,
+      updatedAt: new Date(),
+    };
+
+    if (status === "approved") {
+      updateFields.role = "vendor";
+      updateFields.subscriptionPlan = existing.subscriptionPlan || "free";
+      if (existing.vendorApplication?.businessName) {
+        updateFields.businessName = existing.vendorApplication.businessName;
+      }
+      if (existing.vendorApplication?.location) {
+        updateFields.location = existing.vendorApplication.location;
+      }
+      if (existing.vendorApplication?.bio) {
+        updateFields.bio = existing.vendorApplication.bio;
+      }
+    }
+
+    const updated = await users.findOneAndUpdate(
+      { ...filter, vendorApplicationStatus: "pending" },
+      { $set: updateFields },
+      { returnDocument: "after" }
+    );
+
+    if (!updated) {
+      throw new AppError(
+        409,
+        "This vendor application was already reviewed. Refresh and try again."
+      );
+    }
+
+    return sendSuccess(
+      res,
+      { user: sanitizeUser(updated) },
+      `Vendor application ${status}.`
+    );
+  })
+);
+
 // List all menu items (for approval/management)
 router.get(
   "/menu-items",

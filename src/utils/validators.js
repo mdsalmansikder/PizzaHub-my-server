@@ -2,7 +2,15 @@ import { ObjectId } from "mongodb";
 import { AppError } from "./errors.js";
 
 export const MENU_STATUSES = ["pending", "approved", "rejected", "inactive"];
-export const ORDER_STATUSES = ["pending", "accepted", "rejected", "cancelled"];
+export const ORDER_STATUSES = [
+  "pending",
+  "accepted",
+  "preparing",
+  "out_for_delivery",
+  "delivered",
+  "rejected",
+  "cancelled",
+];
 export const USER_ROLES = ["vendor", "customer", "admin"];
 
 export function isValidObjectId(id) {
@@ -107,6 +115,28 @@ export function validateMenuItemPayload(body, { partial = false } = {}) {
     data.images = cleanedImages;
   }
 
+  if ("isAvailable" in body) {
+    if (typeof body.isAvailable !== "boolean") {
+      throw new AppError(422, "isAvailable must be a boolean.");
+    }
+    data.isAvailable = body.isAvailable;
+  }
+
+  if ("isFeatured" in body) {
+    if (typeof body.isFeatured !== "boolean") {
+      throw new AppError(422, "isFeatured must be a boolean.");
+    }
+    data.isFeatured = body.isFeatured;
+  }
+
+  if ("discountPercent" in body) {
+    const discount = Number(body.discountPercent);
+    if (!Number.isFinite(discount) || discount < 0 || discount > 80) {
+      throw new AppError(422, "discountPercent must be between 0 and 80.");
+    }
+    data.discountPercent = Math.round(discount);
+  }
+
   if (partial && Object.keys(data).length === 0) {
     throw new AppError(400, "No valid updatable fields provided.");
   }
@@ -196,6 +226,30 @@ export function validateProfileUpdatePayload(body, currentRole) {
       throw new AppError(422, "businessName must be at least 2 characters.");
     }
     updates.businessName = body.businessName.trim();
+  }
+
+  if ("bio" in body) {
+    if (currentRole !== "vendor") {
+      throw new AppError(403, "Only vendors can set bio.");
+    }
+    if (body.bio !== null && typeof body.bio !== "string") {
+      throw new AppError(422, "bio must be a string.");
+    }
+    updates.bio = body.bio ? body.bio.trim().slice(0, 400) : null;
+  }
+
+  if ("location" in body) {
+    if (currentRole !== "vendor") {
+      throw new AppError(403, "Only vendors can set location.");
+    }
+    if (
+      body.location !== null &&
+      body.location !== "" &&
+      (typeof body.location !== "string" || body.location.trim().length < 2)
+    ) {
+      throw new AppError(422, "location must be at least 2 characters.");
+    }
+    updates.location = body.location ? body.location.trim() : null;
   }
 
   if (Object.keys(updates).length === 0) {

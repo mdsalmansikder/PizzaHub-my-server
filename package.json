@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "nodemon index.js",
     "start": "node index.js",
+    "build": "node scripts/build.js",
     "test": "node --test tests/api.test.js"
   },
   "keywords": [],

@@ -15,11 +15,22 @@ export async function getAuth() {
   authPromise = (async () => {
     const db = await getDb();
 
+    const hasGoogleClientId = Boolean(process.env.GOOGLE_CLIENT_ID);
+    const hasGoogleClientSecret = Boolean(process.env.GOOGLE_CLIENT_SECRET);
+    if (hasGoogleClientId !== hasGoogleClientSecret) {
+      throw new Error(
+        "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must both be configured."
+      );
+    }
+
     const socialProviders = {};
-    if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+    if (hasGoogleClientId && hasGoogleClientSecret) {
       socialProviders.google = {
         clientId: process.env.GOOGLE_CLIENT_ID,
         clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+        options: {
+          overrideUserInfoOnSignIn: false,
+        },
         mapProfileToUser: () => ({
           role: "customer",
           isBlocked: false,
@@ -47,6 +58,14 @@ export async function getAuth() {
       emailAndPassword: {
         enabled: true,
         minPasswordLength: 6,
+      },
+      account: {
+        accountLinking: {
+          enabled: true,
+          requireLocalEmailVerified: true,
+          allowDifferentEmails: false,
+          disableImplicitLinking: false,
+        },
       },
       socialProviders,
       user: {
@@ -108,11 +127,47 @@ export async function getAuth() {
               };
             },
           },
+          update: {
+            // Defense in depth: privileged fields must never be writable through
+            // any Better Auth user-update path (the profile route uses MongoDB
+            // directly and is validated separately).
+            before: async (data) => {
+              const forbiddenFields = [
+                "role",
+                "isBlocked",
+                "subscriptionPlan",
+                "subscriptionExpiresAt",
+              ];
+              for (const field of forbiddenFields) {
+                if (field in (data || {})) {
+                  throw new APIError("FORBIDDEN", {
+                    message: `Updating '${field}' is not permitted.`,
+                  });
+                }
+              }
+              return { data };
+            },
+          },
         },
       },
       plugins: [jwt()],
       hooks: {
         before: createAuthMiddleware(async (ctx) => {
+          if (ctx.path === "/update-user") {
+            const privilegedFields = [
+              "role",
+              "isBlocked",
+              "subscriptionPlan",
+              "subscriptionExpiresAt",
+            ];
+            for (const field of privilegedFields) {
+              if (Object.prototype.hasOwnProperty.call(ctx.body || {}, field)) {
+                throw new APIError("FORBIDDEN", {
+                  message: `Updating '${field}' is not permitted.`,
+                });
+              }
+            }
+          }
           if (ctx.path === "/sign-up/email") {
             const passwordError = validatePasswordStrength(ctx.body?.password);
             if (passwordError) {

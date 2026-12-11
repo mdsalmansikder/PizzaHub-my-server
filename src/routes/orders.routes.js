@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { ObjectId } from "mongodb";
 import { getCollections } from "../config/db.js";
 import {
   requireCustomer,
@@ -7,9 +8,20 @@ import {
 } from "../middleware/auth.js";
 import { sensitiveLimiter } from "../middleware/rateLimit.js";
 import { AppError, asyncHandler, sendSuccess } from "../utils/errors.js";
-import { toObjectId, validateOrderPayload } from "../utils/validators.js";
+import {
+  ORDER_STATUSES,
+  toObjectId,
+  validateOrderPayload,
+} from "../utils/validators.js";
 
 const router = Router();
+
+const ALLOWED_VENDOR_TRANSITIONS = {
+  pending: ["accepted", "rejected"],
+  accepted: ["preparing", "rejected"],
+  preparing: ["out_for_delivery", "delivered"],
+  out_for_delivery: ["delivered"],
+};
 
 // Customer: create an order (no Stripe involved)
 router.post(
@@ -21,10 +33,10 @@ router.post(
     const { itemId, deliveryDate, deliveryAddress, message } =
       validateOrderPayload(req.body);
 
-    const { menuItems, orders } = await getCollections();
+    const { menuItems, orders, users } = await getCollections();
     const item = await menuItems.findOne({ _id: itemId });
 
-    if (!item || item.status !== "approved") {
+    if (!item || item.status !== "approved" || item.isAvailable === false) {
       throw new AppError(
         404,
         "Menu item not found or is not currently available."
@@ -35,10 +47,53 @@ router.post(
       throw new AppError(403, "You cannot order your own menu item.");
     }
 
+    // Prevent duplicate active orders for the same item and delivery date
+    const dayStart = new Date(deliveryDate);
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const dayEnd = new Date(deliveryDate);
+    dayEnd.setUTCHours(23, 59, 59, 999);
+
+    const existingActiveOrder = await orders.findOne({
+      customerId: req.user.id,
+      itemId: String(item._id),
+      deliveryDate: { $gte: dayStart, $lte: dayEnd },
+      status: { $in: ["pending", "accepted"] },
+    });
+
+    if (existingActiveOrder) {
+      throw new AppError(
+        409,
+        "You already have an active order for this menu item on the selected delivery date."
+      );
+    }
+
+    const vendorQuery = ObjectId.isValid(item.vendorId)
+      ? { $or: [{ _id: new ObjectId(item.vendorId) }, { id: item.vendorId }] }
+      : { id: item.vendorId };
+    const vendorDoc = await users.findOne(vendorQuery);
+
+    if (!vendorDoc || vendorDoc.isBlocked) {
+      throw new AppError(404, "This vendor is not currently accepting orders.");
+    }
+
+    const discountPercent = Number(item.discountPercent) || 0;
+    const finalPrice =
+      discountPercent > 0
+        ? Math.round(item.price * (1 - discountPercent / 100) * 100) / 100
+        : item.price;
+
     const newOrder = {
       itemId: String(item._id),
+      itemName: item.itemName,
+      itemPrice: finalPrice,
+      originalPrice: item.price,
+      discountPercent,
+      itemImage: item.images?.[0] || null,
       vendorId: String(item.vendorId),
+      vendorName:
+        vendorDoc?.businessName || vendorDoc?.name || `Vendor #${String(item.vendorId).slice(-5)}`,
       customerId: req.user.id,
+      customerName: req.user.name || req.user.email,
       deliveryDate,
       deliveryAddress,
       message,
@@ -48,6 +103,7 @@ router.post(
     };
 
     const result = await orders.insertOne(newOrder);
+    await menuItems.updateOne({ _id: itemId }, { $inc: { orderCount: 1 } });
 
     return sendSuccess(
       res,
@@ -85,7 +141,7 @@ router.get(
 
     if (
       typeof req.query.status === "string" &&
-      ["pending", "accepted", "rejected", "cancelled"].includes(req.query.status)
+      ORDER_STATUSES.includes(req.query.status)
     ) {
       filter.status = req.query.status;
     }
@@ -158,7 +214,7 @@ router.patch(
   })
 );
 
-// Vendor: accept or reject own pending order
+// Vendor: accept, reject, prepare, or update order delivery status
 router.patch(
   "/:id/status",
   verifyToken,
@@ -167,8 +223,18 @@ router.patch(
     const orderId = toObjectId(req.params.id, "order ID");
     const nextStatus = req.body?.status;
 
-    if (!["accepted", "rejected"].includes(nextStatus)) {
-      throw new AppError(422, "status must be 'accepted' or 'rejected'.");
+    const validVendorTargetStatuses = [
+      "accepted",
+      "rejected",
+      "preparing",
+      "out_for_delivery",
+      "delivered",
+    ];
+    if (!validVendorTargetStatuses.includes(nextStatus)) {
+      throw new AppError(
+        422,
+        `status must be one of: ${validVendorTargetStatuses.join(", ")}.`
+      );
     }
 
     const { orders } = await getCollections();
@@ -183,8 +249,16 @@ router.patch(
       );
     }
 
+    const allowedNext = ALLOWED_VENDOR_TRANSITIONS[existing.status] || [];
+    if (!allowedNext.includes(nextStatus)) {
+      throw new AppError(
+        409,
+        `Cannot transition order from '${existing.status}' to '${nextStatus}'.`
+      );
+    }
+
     const updated = await orders.findOneAndUpdate(
-      { _id: orderId, vendorId: req.user.id, status: "pending" },
+      { _id: orderId, vendorId: req.user.id, status: existing.status },
       { $set: { status: nextStatus, updatedAt: new Date() } },
       { returnDocument: "after" }
     );
@@ -192,7 +266,7 @@ router.patch(
     if (!updated) {
       throw new AppError(
         409,
-        `Cannot transition order from '${existing.status}' to '${nextStatus}'. Only pending orders can be updated.`
+        `Cannot transition order from '${existing.status}' to '${nextStatus}'.`
       );
     }
 

@@ -40,14 +40,6 @@ router.post(
   verifyToken,
   sensitiveLimiter,
   asyncHandler(async (req, res) => {
-    const apiKey = process.env.IMGBB_API_KEY;
-    if (!apiKey) {
-      throw new AppError(
-        500,
-        "Server configuration error: IMGBB_API_KEY is not configured."
-      );
-    }
-
     const rawImage = req.body?.imageBase64 ?? req.body?.image;
     const base64Data = extractBase64Payload(rawImage);
 
@@ -58,6 +50,14 @@ router.post(
     const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
     if (estimatedBytes <= 0 || estimatedBytes > MAX_IMAGE_BYTES) {
       throw new AppError(422, "Image size must be between 1 byte and 5 MB.");
+    }
+
+    const apiKey = process.env.IMGBB_API_KEY?.trim();
+    if (!apiKey) {
+      throw new AppError(
+        503,
+        "ImgBB upload is not configured (missing IMGBB_API_KEY in backend .env). You can paste an image URL or configure IMGBB_API_KEY."
+      );
     }
 
     const formData = new FormData();

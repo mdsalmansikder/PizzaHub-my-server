@@ -152,6 +152,17 @@ See `.env.example`:
 - `STRIPE_PREMIUM_PRICE_ID` (optional; defaults to server-side `$19.99/month` price)
 - `IMGBB_API_KEY`
 
+### Google OAuth Setup (Local)
+
+In [Google Cloud Console](https://console.cloud.google.com/auth/clients), create an OAuth client with type **Web application** and configure:
+
+- Authorized JavaScript origin: `http://localhost:3000`
+- Authorized redirect URI: `http://localhost:8000/api/auth/callback/google`
+
+Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the backend `.env` only. These are server-side Better Auth credentials; do not put them in frontend or `NEXT_PUBLIC_` variables. Google may require configuring the OAuth consent screen and adding test users while the app is in testing mode.
+
+Better Auth validates OAuth state and the Google ID token, including its audience and issuer. Existing accounts are implicitly linked only when Google returns a verified matching email and the existing PizzaHub account has a verified email. Linking does not overwrite existing user profile data or roles.
+
 ---
 
 ## Installation & Local Run
@@ -169,6 +180,13 @@ npm run dev
 npm test
 ```
 Tests run against an isolated test database (`DB_NAME=a09assairmentdata_test`) so production data is never touched.
+
+## Build
+
+```bash
+npm run build
+```
+The build script runs Node.js syntax checks across all JavaScript source and test files.
 
 ## Deployment (Vercel)
 
