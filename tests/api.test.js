@@ -7,7 +7,7 @@ import Stripe from "stripe";
 
 // Isolate test database BEFORE importing app/db
 process.env.NODE_ENV = "test";
-process.env.DB_NAME = "a09assairmentdata_test";
+process.env.DB_NAME = process.env.TEST_DB_NAME || "a09assairmentdata_test";
 process.env.CLIENT_URL = "http://localhost:3000";
 process.env.BETTER_AUTH_SECRET =
   process.env.BETTER_AUTH_SECRET || "test-only-better-auth-secret-32-chars-min";
@@ -135,7 +135,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
 
     const health = await apiFetch("/api/health");
     assert.equal(health.status, 200);
-    assert.equal(health.body.data.database, "a09assairmentdata_test");
+    assert.equal(health.body.data.database, process.env.DB_NAME);
   });
 
   it("allows credentialed CORS preflight from the configured frontend", async () => {
@@ -248,10 +248,11 @@ describe("PizzaHub Backend API Integration Tests", () => {
     });
     customerAuth = await signUpAndGetJwt({
       name: "Alice Customer",
-      email: "customer1@pizzahub.test",
+      email: "Customer1@PizzaHub.test",
       password: "Password1",
       role: "customer",
     });
+    assert.equal(customerAuth.user.email, "customer1@pizzahub.test");
     adminAuth = await signUpAndGetJwt({
       name: "Platform Admin",
       email: "admin@pizzahub.test",
@@ -272,13 +273,14 @@ describe("PizzaHub Backend API Integration Tests", () => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        email: "customer1@pizzahub.test",
+        email: "CUSTOMER1@PIZZAHUB.TEST",
         password: "Password1",
       }),
     });
 
     assert.equal(signInResponse.status, 200);
     assert.equal(signInResponse.body.user.id, customerAuth.user.id);
+    assert.ok(extractSessionCookie(signInResponse.headers));
 
     const userCountBefore = await db
       .collection("users")

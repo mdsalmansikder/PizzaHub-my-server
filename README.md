@@ -194,9 +194,16 @@ The build script runs Node.js syntax checks across all JavaScript source and tes
 
 1. Push the repository to GitHub (ensure `.env` is not committed).
 2. Import the repository into Vercel (`vercel.json` routes all requests to `index.js`).
-3. Configure all environment variables in Vercel Project Settings.
-4. Set `CLIENT_URL` and `BETTER_AUTH_URL` to your production URLs.
-5. Configure the Stripe Webhook endpoint to `https://<your-backend-domain>/api/stripe/webhook`.
+3. Configure these variables on the **backend Vercel project**:
+   - `MONGODB_URI` and `DB_NAME` for the same database used by registration and sign-in.
+   - `BETTER_AUTH_URL=https://pizza-hub-my-server.vercel.app`
+   - `CLIENT_URL=https://pizza-hub-my-client.vercel.app`
+   - `BETTER_AUTH_SECRET` (stable, random, and at least 32 characters)
+   - Stripe and ImgBB variables required by the existing features.
+4. Configure the **frontend Vercel project** with `NEXT_PUBLIC_API_URL=https://pizza-hub-my-server.vercel.app`. This public variable is embedded at build time, so redeploy after changing it. `NEXT_PUBLIC_SERVER_URL` remains a supported legacy alias.
+5. Configure the Stripe Webhook endpoint to `https://pizza-hub-my-server.vercel.app/api/stripe/webhook`.
+
+The backend uses secure `SameSite=None` cookies in production, credentialed CORS for `CLIENT_URL`, and one trusted Vercel proxy hop. Do not set `BETTER_AUTH_SECRET` in the frontend project.
 
 ---
 
