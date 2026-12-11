@@ -163,6 +163,8 @@ Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the backend `.env` only. Th
 
 Better Auth validates OAuth state and the Google ID token, including its audience and issuer. Existing accounts are implicitly linked only when Google returns a verified matching email and the existing PizzaHub account has a verified email. Linking does not overwrite existing user profile data or roles.
 
+For production, set `MONGODB_URI`, `BETTER_AUTH_URL`, and `BETTER_AUTH_SECRET` in Vercel. `BETTER_AUTH_URL` must be the HTTPS backend origin, and `BETTER_AUTH_SECRET` must be at least 32 characters. Set `CLIENT_URL` to `https://pizza-hub-my-client.vercel.app` (or your deployed frontend origin). Production auth cookies use `SameSite=None; Secure` for cross-origin requests; browser clients must send credentials.
+
 ---
 
 ## Installation & Local Run

@@ -3,6 +3,7 @@ import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { jwt } from "better-auth/plugins";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { getDb } from "./db.js";
+import { getTrustedOrigins } from "./origins.js";
 import { validatePasswordStrength } from "../utils/validators.js";
 
 let authInstance = null;
@@ -39,10 +40,7 @@ export async function getAuth() {
       };
     }
 
-    const trustedOrigins = [
-      process.env.CLIENT_URL,
-      process.env.BETTER_AUTH_URL,
-    ].filter(Boolean);
+    const trustedOrigins = getTrustedOrigins();
 
     authInstance = betterAuth({
       database: mongodbAdapter(db),
@@ -55,6 +53,12 @@ export async function getAuth() {
           ? "test-only-better-auth-secret-32-chars-min"
           : undefined),
       trustedOrigins,
+      advanced: {
+        useSecureCookies: process.env.NODE_ENV === "production",
+        defaultCookieAttributes: {
+          sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+        },
+      },
       emailAndPassword: {
         enabled: true,
         minPasswordLength: 6,

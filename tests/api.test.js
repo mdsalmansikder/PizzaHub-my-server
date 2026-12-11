@@ -1,6 +1,8 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import express from "express";
+import { ipKeyGenerator } from "express-rate-limit";
 import Stripe from "stripe";
 
 // Isolate test database BEFORE importing app/db
@@ -15,6 +17,10 @@ process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret_1234567890";
 
 const { default: app } = await import("../index.js");
 const { closeMongoDB, connectToMongoDB, getDb } = await import("../src/config/db.js");
+const { assertProductionEnvironment } = await import("../src/config/environment.js");
+const { getTrustedOrigins, PRODUCTION_CLIENT_ORIGIN } = await import("../src/config/origins.js");
+const { configureProxyTrust } = await import("../src/config/proxy.js");
+const { authLimiter } = await import("../src/middleware/rateLimit.js");
 const { resetAuthInstance } = await import("../src/config/auth.js");
 
 let server;
@@ -132,6 +138,52 @@ describe("PizzaHub Backend API Integration Tests", () => {
     assert.equal(health.body.data.database, "a09assairmentdata_test");
   });
 
+  it("allows credentialed CORS preflight from the configured frontend", async () => {
+    const response = await apiFetch("/api/auth/sign-in/email", {
+      method: "OPTIONS",
+      headers: {
+        Origin: process.env.CLIENT_URL,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+      },
+    });
+
+    assert.equal(response.status, 204);
+    assert.equal(
+      response.headers.get("access-control-allow-origin"),
+      process.env.CLIENT_URL
+    );
+    assert.equal(response.headers.get("access-control-allow-credentials"), "true");
+  });
+
+  it("validates production auth configuration and trusted origins", async () => {
+    assert.throws(
+      () => assertProductionEnvironment({ NODE_ENV: "production" }),
+      /MONGODB_URI, BETTER_AUTH_URL, BETTER_AUTH_SECRET/
+    );
+    assert.throws(
+      () =>
+        assertProductionEnvironment({
+          NODE_ENV: "production",
+          MONGODB_URI: "mongodb+srv://example.invalid/db",
+          BETTER_AUTH_URL: "http://pizza-hub-my-server.vercel.app",
+          BETTER_AUTH_SECRET: "a".repeat(32),
+        }),
+      /BETTER_AUTH_URL must be a valid HTTPS origin/
+    );
+    assert.doesNotThrow(() =>
+      assertProductionEnvironment({
+        NODE_ENV: "production",
+        MONGODB_URI: "mongodb+srv://example.invalid/db",
+        BETTER_AUTH_URL: "https://pizza-hub-my-server.vercel.app",
+        CLIENT_URL: PRODUCTION_CLIENT_ORIGIN,
+        BETTER_AUTH_SECRET: "a".repeat(32),
+      })
+    );
+    assert.ok(getTrustedOrigins(true).includes(PRODUCTION_CLIENT_ORIGIN));
+    assert.ok(getTrustedOrigins(false).includes("http://localhost:3000"));
+  });
+
   it("enforces password rules and blocks public admin registration", async () => {
     const weakPass = await apiFetch("/api/auth/sign-up/email", {
       method: "POST",
@@ -247,6 +299,16 @@ describe("PizzaHub Backend API Integration Tests", () => {
 
     assert.notEqual(duplicateSignup.status, 200);
     assert.equal(userCountAfter, userCountBefore);
+
+    const invalidCredentials = await apiFetch("/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "customer1@pizzahub.test",
+        password: "IncorrectPassword1",
+      }),
+    });
+    assert.equal(invalidCredentials.status, 401);
   });
 
   it("rejects missing or invalid JWT tokens with 401", async () => {
@@ -1263,5 +1325,104 @@ describe("PizzaHub Backend API Integration Tests", () => {
         (item) => item._id === thirdId && item.status === "inactive"
       )
     );
+  });
+
+  it("retrieves and signs out an authenticated Better Auth session", async () => {
+    const session = await apiFetch("/api/auth/get-session", {
+      headers: { Cookie: customerAuth.cookie },
+    });
+    assert.equal(session.status, 200);
+    assert.equal(session.body.user.id, customerAuth.user.id);
+
+    const signedOut = await apiFetch("/api/auth/sign-out", {
+      method: "POST",
+      headers: { Cookie: customerAuth.cookie },
+    });
+    assert.equal(signedOut.status, 200);
+    assert.ok(signedOut.headers.get("set-cookie"));
+  });
+
+  it("trusts only Vercel's single forwarded hop and rate-limits IPv4 and IPv6 clients", async () => {
+    const localApp = express();
+    configureProxyTrust(localApp, false);
+    assert.equal(localApp.get("trust proxy"), false);
+
+    const vercelApp = express();
+    configureProxyTrust(vercelApp, true);
+    assert.equal(vercelApp.get("trust proxy"), 1);
+    vercelApp.use("/api/auth", authLimiter);
+    vercelApp.post("/api/auth/sign-up/email", (req, res) => {
+      res.json({ ip: req.ip, ips: req.ips });
+    });
+
+    const proxyServer = await new Promise((resolve) => {
+      const listeningServer = vercelApp.listen(0, "127.0.0.1", () =>
+        resolve(listeningServer)
+      );
+    });
+    const address = proxyServer.address();
+    const proxyUrl = `http://127.0.0.1:${address.port}/api/auth/sign-up/email`;
+    const previousRateLimitTestSetting = process.env.ENABLE_RATE_LIMIT_IN_TEST;
+    process.env.ENABLE_RATE_LIMIT_IN_TEST = "true";
+
+    async function sendWithForwardedIp(ip) {
+      return fetch(proxyUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": `198.51.100.77, ${ip}`,
+          Forwarded: "for=192.0.2.55",
+        },
+        body: "{}",
+      });
+    }
+
+    try {
+      const firstIpv4 = await sendWithForwardedIp("203.0.113.8");
+      assert.equal(firstIpv4.status, 200);
+      const clientAddresses = await firstIpv4.json();
+      assert.equal(clientAddresses.ip, "203.0.113.8");
+      assert.deepEqual(clientAddresses.ips, ["203.0.113.8"]);
+
+      for (let request = 1; request < 40; request += 1) {
+        const response = await sendWithForwardedIp("203.0.113.8");
+        assert.equal(response.status, 200);
+      }
+      assert.equal((await sendWithForwardedIp("203.0.113.8")).status, 429);
+
+      const otherIpv4 = await sendWithForwardedIp("203.0.113.9");
+      assert.equal(otherIpv4.status, 200);
+
+      const ipv6Addresses = [
+        "2001:db8:abcd:1200::1",
+        "2001:db8:abcd:12ff::1",
+      ];
+      const ipv6Keys = ipv6Addresses.map((ip) => ipKeyGenerator(ip));
+      assert.equal(ipv6Keys[0], ipv6Keys[1]);
+      assert.equal(ipKeyGenerator("192.0.2.1"), "192.0.2.1");
+
+      for (let request = 0; request < 40; request += 1) {
+        const address = ipv6Addresses[request % ipv6Addresses.length];
+        const response = await sendWithForwardedIp(address);
+        assert.equal(response.status, 200);
+      }
+      assert.equal(
+        (await sendWithForwardedIp(ipv6Addresses[0])).status,
+        429
+      );
+      assert.equal(
+        (await sendWithForwardedIp("2001:db8:abcd:1300::1")).status,
+        200
+      );
+    } finally {
+      await new Promise((resolve, reject) => {
+        proxyServer.close((error) => (error ? reject(error) : resolve()));
+      });
+      if (previousRateLimitTestSetting === undefined) {
+        delete process.env.ENABLE_RATE_LIMIT_IN_TEST;
+      } else {
+        process.env.ENABLE_RATE_LIMIT_IN_TEST = previousRateLimitTestSetting;
+      }
+    }
   });
 });

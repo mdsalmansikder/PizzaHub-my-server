@@ -2,6 +2,7 @@ import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { getCollections } from "../config/db.js";
 import { sanitizeUser, verifyToken } from "../middleware/auth.js";
+import { sensitiveLimiter } from "../middleware/rateLimit.js";
 import { AppError, asyncHandler, sendSuccess } from "../utils/errors.js";
 import {
   isValidHttpUrl,
@@ -132,6 +133,7 @@ router.patch(
 router.post(
   "/vendor-apply",
   verifyToken,
+  sensitiveLimiter,
   asyncHandler(async (req, res) => {
     if (req.user.role === "vendor") {
       throw new AppError(400, "Your account is already an approved vendor.");

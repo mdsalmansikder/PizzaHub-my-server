@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { toNodeHandler } from "better-auth/node";
 import { getAuth } from "./src/config/auth.js";
 import { connectToMongoDB, getDb } from "./src/config/db.js";
+import { assertProductionEnvironment } from "./src/config/environment.js";
+import { getTrustedOrigins } from "./src/config/origins.js";
+import { configureProxyTrust } from "./src/config/proxy.js";
 import { verifyToken } from "./src/middleware/auth.js";
 import { authLimiter } from "./src/middleware/rateLimit.js";
 import adminRoutes from "./src/routes/admin.routes.js";
@@ -18,11 +21,10 @@ import usersRoutes from "./src/routes/users.routes.js";
 import { errorHandler, notFoundHandler, sendSuccess } from "./src/utils/errors.js";
 
 export const app = express();
+assertProductionEnvironment();
+configureProxyTrust(app);
 
-const allowedOrigins = [
-  process.env.CLIENT_URL,
-  process.env.BETTER_AUTH_URL,
-].filter(Boolean);
+const allowedOrigins = getTrustedOrigins();
 
 app.use(
   cors({
