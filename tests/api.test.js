@@ -640,6 +640,44 @@ describe("PizzaHub Backend API Integration Tests", () => {
     assert.equal(browseAfterReapprove.body.data.items.length, 2);
   });
 
+  it("keeps menu browsing public while rejecting guest and vendor order creation", async () => {
+    // Guests can browse the featured listing and read item details anonymously.
+    const publicFeatured = await apiFetch("/api/menu-items?featured=true&limit=10");
+    assert.equal(publicFeatured.status, 200);
+    assert.ok(Array.isArray(publicFeatured.body.data.items));
+
+    const publicItem = await apiFetch(`/api/menu-items/${approvedItemId}`);
+    assert.equal(publicItem.status, 200);
+    assert.equal(publicItem.body.data.item._id, approvedItemId);
+
+    // Ordering is a customer-only API and cannot be reached without a token.
+    const guestOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        itemId: approvedItemId,
+        deliveryDate: dateInUtcDays(7),
+        deliveryAddress: "Guest Order Road, Dhaka",
+      }),
+    });
+    assert.equal(guestOrder.status, 401);
+
+    // A vendor account can browse, but cannot use the customer ordering API.
+    const vendorOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${vendorAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: approvedItemId,
+        deliveryDate: dateInUtcDays(7),
+        deliveryAddress: "Vendor Order Road, Dhaka",
+      }),
+    });
+    assert.equal(vendorOrder.status, 403);
+  });
+
   it("enforces order creation, anti-self-order, cancel, and vendor accept/reject", async () => {
     // Vendor cannot place customer order
     const vendorOrder = await apiFetch("/api/orders", {
