@@ -3,7 +3,11 @@ import { ObjectId } from "mongodb";
 import { getCollections } from "../config/db.js";
 import { requireAdmin, sanitizeUser, verifyToken } from "../middleware/auth.js";
 import { AppError, asyncHandler, sendSuccess } from "../utils/errors.js";
-import { escapeRegex, toObjectId } from "../utils/validators.js";
+import {
+  escapeRegex,
+  ORDER_STATUSES,
+  toObjectId,
+} from "../utils/validators.js";
 
 const router = Router();
 
@@ -285,7 +289,7 @@ router.get(
     const filter = {};
     if (
       typeof status === "string" &&
-      ["pending", "accepted", "rejected", "cancelled"].includes(status.trim())
+      ORDER_STATUSES.includes(status.trim())
     ) {
       filter.status = status.trim();
     }
@@ -314,6 +318,35 @@ router.get(
       },
       "Platform orders fetched."
     );
+  })
+);
+
+// Admin: update the status of any platform order
+router.patch(
+  "/orders/:id/status",
+  asyncHandler(async (req, res) => {
+    const orderId = toObjectId(req.params.id, "order ID");
+    const { status } = req.body || {};
+
+    if (typeof status !== "string" || !ORDER_STATUSES.includes(status)) {
+      throw new AppError(
+        422,
+        `status must be one of: ${ORDER_STATUSES.join(", ")}.`
+      );
+    }
+
+    const { orders } = await getCollections();
+    const updated = await orders.findOneAndUpdate(
+      { _id: orderId },
+      { $set: { status, updatedAt: new Date() } },
+      { returnDocument: "after" }
+    );
+
+    if (!updated) {
+      throw new AppError(404, "Order not found.");
+    }
+
+    return sendSuccess(res, { order: updated }, `Order ${status}.`);
   })
 );
 

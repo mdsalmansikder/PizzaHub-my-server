@@ -144,19 +144,92 @@ export function validateMenuItemPayload(body, { partial = false } = {}) {
   return data;
 }
 
+export const MAX_ORDER_LINES = 20;
+export const MAX_ITEM_QUANTITY = 99;
+
+function normalizeOrderItems(body) {
+  const rawItems = body.items;
+
+  if (rawItems !== undefined) {
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      throw new AppError(422, "items must be a non-empty array of cart lines.");
+    }
+    if (rawItems.length > MAX_ORDER_LINES) {
+      throw new AppError(
+        422,
+        `An order cannot contain more than ${MAX_ORDER_LINES} different menu items.`
+      );
+    }
+
+    const merged = new Map();
+
+    for (const rawLine of rawItems) {
+      if (!rawLine || typeof rawLine !== "object" || Array.isArray(rawLine)) {
+        throw new AppError(422, "Every cart line must be an object.");
+      }
+
+      const itemId = toObjectId(rawLine.itemId, "itemId");
+      const quantity = Number(rawLine.quantity);
+
+      if (
+        !Number.isInteger(quantity) ||
+        quantity < 1 ||
+        quantity > MAX_ITEM_QUANTITY
+      ) {
+        throw new AppError(
+          422,
+          `quantity must be a whole number between 1 and ${MAX_ITEM_QUANTITY}.`
+        );
+      }
+
+      const key = String(itemId);
+      const existing = merged.get(key);
+      const nextQuantity = (existing?.quantity || 0) + quantity;
+
+      if (nextQuantity > MAX_ITEM_QUANTITY) {
+        throw new AppError(
+          422,
+          `quantity must be a whole number between 1 and ${MAX_ITEM_QUANTITY}.`
+        );
+      }
+
+      merged.set(key, { itemId, quantity: nextQuantity });
+    }
+
+    return [...merged.values()];
+  }
+
+  // Backward compatibility: the original single-item ordering flow.
+  const itemId = toObjectId(body.itemId, "itemId");
+  return [{ itemId, quantity: 1 }];
+}
+
 export function validateOrderPayload(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new AppError(400, "Invalid request body.");
   }
 
-  const itemId = toObjectId(body.itemId, "itemId");
+  const items = normalizeOrderItems(body);
 
   if (typeof body.deliveryDate !== "string" || !body.deliveryDate.trim()) {
     throw new AppError(422, "deliveryDate is required.");
   }
-  const parsedDate = new Date(body.deliveryDate);
-  if (Number.isNaN(parsedDate.getTime())) {
-    throw new AppError(422, "deliveryDate must be a valid date.");
+  const dateValue = body.deliveryDate.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateValue)) {
+    throw new AppError(422, "deliveryDate must be a valid YYYY-MM-DD date.");
+  }
+  const parsedDate = new Date(`${dateValue}T00:00:00.000Z`);
+  if (
+    Number.isNaN(parsedDate.getTime()) ||
+    parsedDate.toISOString().slice(0, 10) !== dateValue
+  ) {
+    throw new AppError(422, "deliveryDate must be a valid calendar date.");
+  }
+
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+  if (parsedDate < today) {
+    throw new AppError(422, "deliveryDate cannot be in the past.");
   }
 
   if (
@@ -175,7 +248,9 @@ export function validateOrderPayload(body) {
   }
 
   return {
-    itemId,
+    // `itemId` is kept for callers that still expect the legacy single-item shape.
+    itemId: items[0].itemId,
+    items,
     deliveryDate: parsedDate,
     deliveryAddress: body.deliveryAddress.trim(),
     message,

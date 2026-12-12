@@ -1,6 +1,7 @@
 import { createLocalJWKSet, createRemoteJWKSet, errors, jwtVerify } from "jose";
 import { ObjectId } from "mongodb";
 import { getCollections } from "../config/db.js";
+import { getAuthJwtSettings } from "../config/environment.js";
 import { AppError } from "../utils/errors.js";
 import { validatePasswordStrength } from "../utils/validators.js";
 
@@ -14,9 +15,8 @@ function getRemoteJwks(jwksUrl) {
 }
 
 async function verifyJwtTokenString(token) {
-  const verifyOptions = {};
-  if (process.env.JWT_ISSUER) verifyOptions.issuer = process.env.JWT_ISSUER;
-  if (process.env.JWT_AUDIENCE) verifyOptions.audience = process.env.JWT_AUDIENCE;
+  const { issuer, audience } = getAuthJwtSettings();
+  const verifyOptions = { issuer, audience };
 
   const explicitJwksBase = process.env.BETTER_AUTH_URL;
 

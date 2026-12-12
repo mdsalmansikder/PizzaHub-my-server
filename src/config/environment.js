@@ -1,3 +1,14 @@
+export function getAuthJwtSettings(env = process.env) {
+  const baseURL =
+    env.BETTER_AUTH_URL || `http://localhost:${env.PORT || 8000}`;
+
+  return {
+    baseURL,
+    issuer: env.JWT_ISSUER?.trim() || baseURL,
+    audience: env.JWT_AUDIENCE?.trim() || baseURL,
+  };
+}
+
 export function assertProductionEnvironment(env = process.env) {
   if (env.NODE_ENV !== "production") return;
 

@@ -3,6 +3,7 @@ import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { jwt } from "better-auth/plugins";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { getDb } from "./db.js";
+import { getAuthJwtSettings } from "./environment.js";
 import { getTrustedOrigins } from "./origins.js";
 import { validatePasswordStrength } from "../utils/validators.js";
 
@@ -41,12 +42,11 @@ export async function getAuth() {
     }
 
     const trustedOrigins = getTrustedOrigins();
+    const jwtSettings = getAuthJwtSettings();
 
     authInstance = betterAuth({
       database: mongodbAdapter(db),
-      baseURL:
-        process.env.BETTER_AUTH_URL ||
-        `http://localhost:${process.env.PORT || 8000}`,
+      baseURL: jwtSettings.baseURL,
       secret:
         process.env.BETTER_AUTH_SECRET ||
         (process.env.NODE_ENV === "test"
@@ -154,7 +154,14 @@ export async function getAuth() {
           },
         },
       },
-      plugins: [jwt()],
+      plugins: [
+        jwt({
+          jwt: {
+            issuer: jwtSettings.issuer,
+            audience: jwtSettings.audience,
+          },
+        }),
+      ],
       hooks: {
         before: createAuthMiddleware(async (ctx) => {
           if (ctx.path === "/update-user") {

@@ -52,7 +52,7 @@ Official backend API server for **PizzaHub** (Assignment 9), built with **Node.j
 1. Client registers (`POST /api/auth/sign-up/email`) or signs in (`POST /api/auth/sign-in/email` or Google OAuth).
 2. Password strength is enforced (minimum 6 characters, at least 1 uppercase and 1 lowercase letter). Public `role: "admin"` registration is rejected with `403`.
 3. Client obtains a JWT from Better Auth (`GET /api/auth/token`) and sends `Authorization: Bearer <token>` to backend APIs.
-4. `verifyToken` middleware verifies the JWT signature and expiry against Better Auth's JWKS (`/api/auth/jwks` or local `jwks` collection), loads the user from MongoDB `users`, checks `isBlocked`, and auto-downgrades expired `premium` subscriptions.
+4. `verifyToken` middleware verifies the JWT signature, expiry, issuer, and audience against Better Auth's JWKS (`/api/auth/jwks` or local `jwks` collection), loads the user from MongoDB `users`, checks `isBlocked`, and auto-downgrades expired `premium` subscriptions.
 5. Role middleware (`requireAdmin`, `requireVendor`, `requireCustomer`) and route-level ownership checks enforce server-side authorization.
 
 ---
@@ -143,14 +143,16 @@ See `.env.example`:
 - `CLIENT_URL`
 - `BETTER_AUTH_URL`
 - `BETTER_AUTH_SECRET`
-- `JWT_ISSUER` (optional)
-- `JWT_AUDIENCE` (optional)
+- `JWT_ISSUER` (optional; defaults to `BETTER_AUTH_URL`)
+- `JWT_AUDIENCE` (optional; defaults to `BETTER_AUTH_URL`)
 - `GOOGLE_CLIENT_ID`
 - `GOOGLE_CLIENT_SECRET`
 - `STRIPE_SECRET_KEY`
 - `STRIPE_WEBHOOK_SECRET`
 - `STRIPE_PREMIUM_PRICE_ID` (optional; defaults to server-side `$19.99/month` price)
 - `IMGBB_API_KEY`
+
+Better Auth signs access JWTs with its managed JWKS keys in MongoDB; `jose` verifies the signature, expiration, issuer, and audience on protected APIs. Issuer and audience default to the same Better Auth base URL used when signing. The optional `JWT_ISSUER` and `JWT_AUDIENCE` overrides are applied to both token issuance and verification. There is no separate `JWT_SECRET`, token-exchange service, or refresh-token implementation; browser sessions remain Better Auth cookie sessions, and the frontend obtains short-lived Bearer JWTs from `/api/auth/token`.
 
 ### Google OAuth Setup (Local)
 

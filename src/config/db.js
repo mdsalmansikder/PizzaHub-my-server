@@ -82,6 +82,11 @@ export async function ensureIndexes(db) {
       orders.createIndex({ vendorId: 1, createdAt: -1 }),
       orders.createIndex({ itemId: 1 }),
       orders.createIndex({ status: 1 }),
+      orders.createIndex({ orderGroupId: 1 }),
+      orders.createIndex(
+        { orderNumber: 1 },
+        { unique: true, sparse: true }
+      ),
 
       transactions.createIndex({ vendorId: 1, createdAt: -1 }),
       transactions.createIndex(

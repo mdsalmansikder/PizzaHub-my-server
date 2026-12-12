@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import express from "express";
 import { ipKeyGenerator } from "express-rate-limit";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import Stripe from "stripe";
 
 // Isolate test database BEFORE importing app/db
@@ -11,13 +12,18 @@ process.env.DB_NAME = process.env.TEST_DB_NAME || "a09assairmentdata_test";
 process.env.CLIENT_URL = "http://localhost:3000";
 process.env.BETTER_AUTH_SECRET =
   process.env.BETTER_AUTH_SECRET || "test-only-better-auth-secret-32-chars-min";
+process.env.JWT_ISSUER = "https://auth.test.pizzahub";
+process.env.JWT_AUDIENCE = "pizzahub-api";
 process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
 process.env.GOOGLE_CLIENT_SECRET = "test-google-client-secret";
 process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret_1234567890";
 
 const { default: app } = await import("../index.js");
 const { closeMongoDB, connectToMongoDB, getDb } = await import("../src/config/db.js");
-const { assertProductionEnvironment } = await import("../src/config/environment.js");
+const {
+  assertProductionEnvironment,
+  getAuthJwtSettings,
+} = await import("../src/config/environment.js");
 const { getTrustedOrigins, PRODUCTION_CLIENT_ORIGIN } = await import("../src/config/origins.js");
 const { configureProxyTrust } = await import("../src/config/proxy.js");
 const { authLimiter } = await import("../src/middleware/rateLimit.js");
@@ -37,6 +43,13 @@ async function apiFetch(path, options = {}) {
     json = { raw: text };
   }
   return { status: res.status, headers: res.headers, body: json };
+}
+
+function dateInUtcDays(daysFromToday) {
+  const date = new Date();
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCDate(date.getUTCDate() + daysFromToday);
+  return date.toISOString().slice(0, 10);
 }
 
 function extractSessionCookie(headers) {
@@ -157,6 +170,24 @@ describe("PizzaHub Backend API Integration Tests", () => {
   });
 
   it("validates production auth configuration and trusted origins", async () => {
+    assert.deepEqual(getAuthJwtSettings({ PORT: "8001" }), {
+      baseURL: "http://localhost:8001",
+      issuer: "http://localhost:8001",
+      audience: "http://localhost:8001",
+    });
+    assert.deepEqual(
+      getAuthJwtSettings({
+        BETTER_AUTH_URL: "https://pizza-hub-my-server.vercel.app",
+        JWT_ISSUER: "https://issuer.pizzahub.example",
+        JWT_AUDIENCE: "pizzahub-api",
+      }),
+      {
+        baseURL: "https://pizza-hub-my-server.vercel.app",
+        issuer: "https://issuer.pizzahub.example",
+        audience: "pizzahub-api",
+      }
+    );
+
     assert.throws(
       () => assertProductionEnvironment({ NODE_ENV: "production" }),
       /MONGODB_URI, BETTER_AUTH_URL, BETTER_AUTH_SECRET/
@@ -321,6 +352,62 @@ describe("PizzaHub Backend API Integration Tests", () => {
       headers: { Authorization: "Bearer invalid.jwt.token" },
     });
     assert.equal(badToken.status, 401);
+  });
+
+  it("enforces JWT issuer, audience, and expiration claims", async () => {
+    const originalIssuer = process.env.JWT_ISSUER;
+    const originalAudience = process.env.JWT_AUDIENCE;
+
+    try {
+      process.env.JWT_ISSUER = `${originalIssuer}-wrong`;
+      const wrongIssuer = await apiFetch("/protected", {
+        headers: { Authorization: `Bearer ${customerAuth.token}` },
+      });
+      assert.equal(wrongIssuer.status, 401);
+
+      process.env.JWT_ISSUER = originalIssuer;
+      process.env.JWT_AUDIENCE = `${originalAudience}-wrong`;
+      const wrongAudience = await apiFetch("/protected", {
+        headers: { Authorization: `Bearer ${customerAuth.token}` },
+      });
+      assert.equal(wrongAudience.status, 401);
+
+      process.env.JWT_AUDIENCE = originalAudience;
+      const { publicKey, privateKey } = await generateKeyPair("EdDSA");
+      const kid = "api-test-expired-jwt";
+      const publicJwk = await exportJWK(publicKey);
+      await db.collection("jwks").insertOne({
+        id: kid,
+        publicKey: JSON.stringify({
+          ...publicJwk,
+          alg: "EdDSA",
+          use: "sig",
+          kid,
+        }),
+        privateKey: "",
+        alg: "EdDSA",
+        createdAt: new Date(),
+      });
+
+      try {
+        const expiredToken = await new SignJWT({})
+          .setProtectedHeader({ alg: "EdDSA", kid })
+          .setIssuer(originalIssuer)
+          .setAudience(originalAudience)
+          .setSubject(customerAuth.user.id)
+          .setExpirationTime(Math.floor(Date.now() / 1000) - 30)
+          .sign(privateKey);
+        const expired = await apiFetch("/protected", {
+          headers: { Authorization: `Bearer ${expiredToken}` },
+        });
+        assert.equal(expired.status, 401);
+      } finally {
+        await db.collection("jwks").deleteOne({ id: kid });
+      }
+    } finally {
+      process.env.JWT_ISSUER = originalIssuer;
+      process.env.JWT_AUDIENCE = originalAudience;
+    }
   });
 
   it("prevents users from modifying role or subscription via profile update", async () => {
@@ -563,7 +650,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItemId,
-        deliveryDate: "2026-12-20",
+        deliveryDate: dateInUtcDays(8),
         deliveryAddress: "123 Pizza St, Dhaka",
       }),
     });
@@ -578,11 +665,25 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: pendingItemId,
-        deliveryDate: "2026-12-20",
+        deliveryDate: dateInUtcDays(8),
         deliveryAddress: "123 Pizza St, Dhaka",
       }),
     });
     assert.equal(pendingOrder.status, 404);
+
+    const pastDateOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        itemId: approvedItemId,
+        deliveryDate: dateInUtcDays(-1),
+        deliveryAddress: "123 Pizza St, Dhaka",
+      }),
+    });
+    assert.equal(pastDateOrder.status, 422);
 
     // Customer places valid order 1 and cancels it
     const order1 = await apiFetch("/api/orders", {
@@ -593,7 +694,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItemId,
-        deliveryDate: "2026-12-20",
+        deliveryDate: dateInUtcDays(8),
         deliveryAddress: "123 Pizza St, Dhaka",
         message: "Extra cheese",
       }),
@@ -624,7 +725,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItem2Id,
-        deliveryDate: "2026-12-21",
+        deliveryDate: dateInUtcDays(9),
         deliveryAddress: "456 Pasta Ave, Dhaka",
       }),
     });
@@ -719,7 +820,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItem2Id,
-        deliveryDate: "2026-12-30",
+        deliveryDate: dateInUtcDays(18),
         deliveryAddress: "789 Blocked Vendor Rd, Dhaka",
       }),
     });
@@ -974,7 +1075,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: v2ItemId,
-        deliveryDate: "2026-12-26",
+        deliveryDate: dateInUtcDays(14),
         deliveryAddress: "Road 11, Banani, Dhaka",
         message: "Extra crispy please",
       }),
@@ -1137,7 +1238,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItemId,
-        deliveryDate: "2026-12-28",
+        deliveryDate: dateInUtcDays(16),
         deliveryAddress: "Admin HQ, Dhaka",
       }),
     });
@@ -1152,7 +1253,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItemId,
-        deliveryDate: "2026-12-29",
+        deliveryDate: dateInUtcDays(17),
         deliveryAddress: "House 5, Road 2, Dhaka",
       }),
     });
@@ -1166,7 +1267,7 @@ describe("PizzaHub Backend API Integration Tests", () => {
       },
       body: JSON.stringify({
         itemId: approvedItemId,
-        deliveryDate: "2026-12-29",
+        deliveryDate: dateInUtcDays(17),
         deliveryAddress: "House 5, Road 2, Dhaka",
       }),
     });
@@ -1327,6 +1428,190 @@ describe("PizzaHub Backend API Integration Tests", () => {
         (item) => item._id === thirdId && item.status === "inactive"
       )
     );
+  });
+
+  it("places a multi-vendor cart order with server-side prices and vendor visibility", async () => {
+    // Give the second vendor an approved item so the cart spans two vendors.
+    const cartItemRes = await apiFetch("/api/menu-items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${vendor2Auth.token}`,
+      },
+      body: JSON.stringify({
+        itemName: "Cart Combo Calzone",
+        category: "Classic",
+        description: "A cheese-stuffed calzone for cart integration testing",
+        price: 12.5,
+        location: "Chattogram",
+        images: ["https://i.ibb.co/test/calzone.jpg"],
+      }),
+    });
+    assert.equal(cartItemRes.status, 201);
+    const cartItemId = cartItemRes.body.data.item._id;
+
+    const approveCartItem = await apiFetch(
+      `/api/admin/menu-items/${cartItemId}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "approved" }),
+      }
+    );
+    assert.equal(approveCartItem.status, 200);
+
+    // Reject invalid quantities before touching the database.
+    const zeroQuantity = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        items: [{ itemId: cartItemId, quantity: 0 }],
+        deliveryDate: dateInUtcDays(21),
+        deliveryAddress: "99 Cart Validation Road, Dhaka",
+      }),
+    });
+    assert.equal(zeroQuantity.status, 422);
+
+    // Pending/unapproved items can never be ordered from a cart.
+    const pendingCartItem = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        items: [{ itemId: pendingItemId, quantity: 1 }],
+        deliveryDate: dateInUtcDays(21),
+        deliveryAddress: "99 Cart Validation Road, Dhaka",
+      }),
+    });
+    assert.equal(pendingCartItem.status, 404);
+
+    const cartOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        items: [
+          { itemId: approvedItemId, quantity: 2, itemPrice: 0.01 },
+          { itemId: cartItemId, quantity: 3, itemPrice: 0.01 },
+        ],
+        deliveryDate: dateInUtcDays(21),
+        deliveryAddress: "99 Cart Checkout Road, Dhaka",
+        message: "Ring the bell twice",
+      }),
+    });
+    assert.equal(cartOrder.status, 201);
+
+    const cartResponse = cartOrder.body.data;
+    assert.equal(cartResponse.orders.length, 2);
+    assert.ok(cartResponse.orderGroupId);
+    assert.equal(cartResponse.total, 60);
+
+    const vendor1Order = cartResponse.orders.find(
+      (order) => order.vendorId === vendorAuth.user.id
+    );
+    const vendor2Order = cartResponse.orders.find(
+      (order) => order.vendorId === vendor2Auth.user.id
+    );
+    assert.ok(vendor1Order);
+    assert.ok(vendor2Order);
+    assert.equal(vendor1Order.items[0].quantity, 2);
+    assert.equal(vendor1Order.items[0].itemPrice, 11.25);
+    assert.equal(vendor1Order.total, 22.5);
+    assert.equal(vendor2Order.items[0].quantity, 3);
+    assert.equal(vendor2Order.items[0].itemPrice, 12.5);
+    assert.equal(vendor2Order.total, 37.5);
+    assert.equal(vendor1Order.status, "pending");
+    assert.match(vendor1Order.orderNumber, /^PH-/);
+
+    // Both grouped orders are persisted in MongoDB with the same checkout group.
+    const savedOrders = await db
+      .collection("orders")
+      .find({ orderGroupId: cartResponse.orderGroupId })
+      .toArray();
+    assert.equal(savedOrders.length, 2);
+    assert.ok(savedOrders.every((order) => order.status === "pending"));
+
+    // Customer and both vendors see their own part of the order.
+    const myOrders = await apiFetch("/api/orders/my-orders", {
+      headers: { Authorization: `Bearer ${customerAuth.token}` },
+    });
+    assert.equal(myOrders.status, 200);
+    assert.ok(
+      cartResponse.orderIds.every((orderId) =>
+        myOrders.body.data.orders.some((order) => order._id === orderId)
+      )
+    );
+
+    const vendor1Orders = await apiFetch("/api/orders/vendor-orders", {
+      headers: { Authorization: `Bearer ${vendorAuth.token}` },
+    });
+    assert.ok(
+      vendor1Orders.body.data.orders.some(
+        (order) => order._id === vendor1Order._id
+      )
+    );
+
+    const vendor2Orders = await apiFetch("/api/orders/vendor-orders", {
+      headers: { Authorization: `Bearer ${vendor2Auth.token}` },
+    });
+    assert.ok(
+      vendor2Orders.body.data.orders.some(
+        (order) => order._id === vendor2Order._id
+      )
+    );
+
+    const adminOrders = await apiFetch("/api/admin/orders?limit=100", {
+      headers: { Authorization: `Bearer ${adminAuth.token}` },
+    });
+    assert.equal(adminOrders.status, 200);
+    assert.ok(
+      cartResponse.orderIds.every((orderId) =>
+        adminOrders.body.data.orders.some((order) => order._id === orderId)
+      )
+    );
+
+    // A tampered client price is ignored: only $11.25 is charged for one pizza.
+    const tamperedOrder = await apiFetch("/api/orders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${customerAuth.token}`,
+      },
+      body: JSON.stringify({
+        items: [{ itemId: approvedItemId, quantity: 1, itemPrice: 0.01 }],
+        deliveryDate: dateInUtcDays(22),
+        deliveryAddress: "100 Server Price Road, Dhaka",
+      }),
+    });
+    assert.equal(tamperedOrder.status, 201);
+    assert.equal(tamperedOrder.body.data.order.itemPrice, 11.25);
+    assert.equal(tamperedOrder.body.data.order.total, 11.25);
+
+    // Cancelling one grouped order cancels the whole checkout group.
+    const cancelCartOrder = await apiFetch(
+      `/api/orders/${vendor1Order._id}/cancel`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${customerAuth.token}` },
+      }
+    );
+    assert.equal(cancelCartOrder.status, 200);
+
+    const cancelledGroup = await db
+      .collection("orders")
+      .find({ orderGroupId: cartResponse.orderGroupId })
+      .toArray();
+    assert.ok(cancelledGroup.every((order) => order.status === "cancelled"));
   });
 
   it("retrieves and signs out an authenticated Better Auth session", async () => {
