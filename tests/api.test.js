@@ -1597,6 +1597,55 @@ describe("PizzaHub Backend API Integration Tests", () => {
     assert.equal(tamperedOrder.body.data.order.itemPrice, 11.25);
     assert.equal(tamperedOrder.body.data.order.total, 11.25);
 
+    // Admins can move any order through the delivery lifecycle, but vendors cannot.
+    const tamperedOrderId = tamperedOrder.body.data.order._id;
+    const adminUpdateOrder = await apiFetch(
+      `/api/admin/orders/${tamperedOrderId}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "accepted" }),
+      }
+    );
+    assert.equal(adminUpdateOrder.status, 200);
+    assert.equal(adminUpdateOrder.body.data.order.status, "accepted");
+
+    const adminInvalidStatus = await apiFetch(
+      `/api/admin/orders/${tamperedOrderId}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminAuth.token}`,
+        },
+        body: JSON.stringify({ status: "teleported" }),
+      }
+    );
+    assert.equal(adminInvalidStatus.status, 422);
+
+    const vendorAdminAttempt = await apiFetch(
+      `/api/admin/orders/${tamperedOrderId}/status`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${vendorAuth.token}`,
+        },
+        body: JSON.stringify({ status: "rejected" }),
+      }
+    );
+    assert.equal(vendorAdminAttempt.status, 403);
+
+    const persistedAdminStatus = await db
+      .collection("orders")
+      .findOne({
+        orderNumber: tamperedOrder.body.data.order.orderNumber,
+      });
+    assert.equal(persistedAdminStatus.status, "accepted");
+
     // Cancelling one grouped order cancels the whole checkout group.
     const cancelCartOrder = await apiFetch(
       `/api/orders/${vendor1Order._id}/cancel`,
